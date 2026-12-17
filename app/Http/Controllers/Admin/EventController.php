@@ -1454,9 +1454,15 @@ class EventController extends Controller
     }
 
     /**
+     * Combined DomPDF HTML with many full-page backgrounds OOMs the HTML5 parser.
+     * Above this count, bulk download uses one-PDF-at-a-time ZIP instead.
+     */
+    private const BULK_COMBINED_PDF_MAX = 20;
+
+    /**
      * Download certificate PDFs for all attended participants in this event.
      * If 1 attended participant: downloads their certificate PDF directly.
-     * If multiple attended participants: bundles all into a ZIP archive.
+     * Small batches: single combined PDF. Large batches (or ?format=zip): ZIP of individual PDFs.
      */
     public function downloadAttendedCertificates($eventId)
     {
@@ -1576,36 +1582,62 @@ class EventController extends Controller
         // Competition Certificate (21cm x 29.7cm / A4): 595.276 pt x 841.89 pt
         $paperSize = $isCompetition ? [0, 0, 595.276, 841.89] : [0, 0, 680.315, 935.433];
         $certType = $isCompetition ? 'competition' : 'belt';
+        $backgroundPathCache = [];
 
-        $generatePdfForParticipant = function ($participant) use ($beltTemplateCache, $templates, $isCompetition, $certType, $paperSize, $event, $beltKeys) {
-            $template = null;
+        $resolveTemplate = function ($participant) use ($beltTemplateCache, $templates, $isCompetition, $beltKeys) {
             if ($isCompetition) {
-                $template = $templates->firstWhere('certificate_type', 'competition') ?? $templates->first();
-            } else {
-                $nextBelt = $participant['next_belt'] ?? '';
-                $norm = strtolower(trim(preg_replace('/\s*belt\s*$/i', '', $nextBelt)));
-                foreach ($beltKeys as $k) {
-                    if ($k === $norm || str_contains($norm, $k)) {
-                        $template = $beltTemplateCache[$k] ?? null;
-                        break;
-                    }
-                }
-                if (!$template) {
-                    $template = $templates->firstWhere('certificate_type', 'belt') ?? $templates->first();
+                return $templates->firstWhere('certificate_type', 'competition') ?? $templates->first();
+            }
+
+            $nextBelt = $participant['next_belt'] ?? '';
+            $norm = strtolower(trim(preg_replace('/\s*belt\s*$/i', '', $nextBelt)));
+            foreach ($beltKeys as $k) {
+                if ($k === $norm || str_contains($norm, $k)) {
+                    return $beltTemplateCache[$k] ?? null;
                 }
             }
 
-            $backgroundImage = null;
-            if ($template && $template->background_image) {
-                $imagePath = storage_path('app/public/' . $template->background_image);
-                if (!file_exists($imagePath)) {
-                    $imagePath = public_path('storage/' . $template->background_image);
-                }
-                if (file_exists($imagePath)) {
-                    $backgroundImage = 'data:' . mime_content_type($imagePath) . ';base64,' . base64_encode(file_get_contents($imagePath));
+            return $templates->firstWhere('certificate_type', 'belt') ?? $templates->first();
+        };
+
+        $resolveBackgroundPath = function ($template) use (&$backgroundPathCache) {
+            if (!$template || !$template->background_image) {
+                return null;
+            }
+
+            $key = (string) $template->background_image;
+            if (array_key_exists($key, $backgroundPathCache)) {
+                return $backgroundPathCache[$key];
+            }
+
+            $candidates = [
+                public_path('storage/' . $template->background_image),
+                storage_path('app/public/' . $template->background_image),
+                base_path('storage/app/public/' . $template->background_image),
+            ];
+
+            $resolved = null;
+            foreach ($candidates as $imagePath) {
+                if (is_file($imagePath)) {
+                    $resolved = realpath($imagePath) ?: $imagePath;
+                    break;
                 }
             }
 
+            $backgroundPathCache[$key] = $resolved;
+            return $resolved;
+        };
+
+        $makePdf = function (string $view, array $data) use ($paperSize) {
+            return Pdf::loadView($view, $data)
+                ->setPaper($paperSize, 'portrait')
+                ->setOption('enable-html5-parser', true)
+                ->setOption('enable-local-file-access', true)
+                ->setOption('chroot', base_path());
+        };
+
+        $generatePdfForParticipant = function ($participant) use ($resolveTemplate, $resolveBackgroundPath, $makePdf, $certType, $event) {
+            $template = $resolveTemplate($participant);
             $certObj = (object)[
                 'id' => $event->id,
                 'event_title' => $event->title,
@@ -1614,14 +1646,12 @@ class EventController extends Controller
                 'certificate_type' => $certType,
             ];
 
-            return Pdf::loadView('admin.certificates.certificate_pdf', [
+            return $makePdf('admin.certificates.certificate_pdf', [
                 'certificate' => $certObj,
                 'participant' => $participant,
-                'backgroundImage' => $backgroundImage,
+                'backgroundImage' => $resolveBackgroundPath($template),
                 'certType' => $certType,
-            ])->setPaper($paperSize, 'portrait')
-              ->setOption('enable-html5-parser', true)
-              ->setOption('enable-local-file-access', true);
+            ]);
         };
 
         if (count($participants) === 1) {
@@ -1631,7 +1661,12 @@ class EventController extends Controller
             return $pdf->download($safeName . '_certificate.pdf');
         }
 
-        if (request()->query('format') === 'zip') {
+        $forceZip = request()->query('format') === 'zip';
+        $useZip = $forceZip || count($participants) > self::BULK_COMBINED_PDF_MAX;
+
+        if ($useZip) {
+            @set_time_limit(0);
+
             $zipFileName = 'event_' . $event->id . '_attended_certificates_' . time() . '.zip';
             $tempDir = storage_path('app/temp');
             if (!file_exists($tempDir)) {
@@ -1640,51 +1675,51 @@ class EventController extends Controller
             $zipPath = $tempDir . '/' . $zipFileName;
 
             $zip = new ZipArchive();
-            if ($zip->open($zipPath, ZipArchive::CREATE) !== TRUE) {
+            if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
                 return redirect()->back()->with('error', 'Could not create certificates ZIP archive.');
             }
 
-            foreach ($participants as $p) {
-                $pdf = $generatePdfForParticipant($p);
-                $safeName = Str::slug($p['name']) ?: 'certificate';
-                $zip->addFromString($safeName . '_' . $p['registration_id'] . '.pdf', $pdf->output());
+            $tempFiles = [];
+            try {
+                foreach ($participants as $index => $p) {
+                    $pdf = $generatePdfForParticipant($p);
+                    $safeName = Str::slug($p['name']) ?: 'certificate';
+                    $entryName = $safeName . '_' . $p['registration_id'] . '.pdf';
+                    $tmpPdf = $tempDir . '/event_cert_' . $index . '_' . uniqid('', true) . '.pdf';
+                    file_put_contents($tmpPdf, $pdf->output());
+                    unset($pdf);
+                    $tempFiles[] = $tmpPdf;
+                    $zip->addFile($tmpPdf, $entryName);
+
+                    if (($index + 1) % 5 === 0) {
+                        gc_collect_cycles();
+                    }
+                }
+            } catch (\Throwable $e) {
+                $zip->close();
+                foreach ($tempFiles as $file) {
+                    @unlink($file);
+                }
+                @unlink($zipPath);
+                Log::error('Event bulk certificate ZIP failed', [
+                    'event_id' => $event->id,
+                    'error' => $e->getMessage(),
+                ]);
+                return redirect()->back()->with('error', 'Certificate download failed due to a server error. Please try again.');
             }
 
             $zip->close();
+            foreach ($tempFiles as $file) {
+                @unlink($file);
+            }
+
             return response()->download($zipPath, $zipFileName)->deleteFileAfterSend(true);
         }
 
-        // Single combined PDF with each certificate on a separate page
+        // Single combined PDF with each certificate on a separate page (small batches only)
         $items = [];
         foreach ($participants as $p) {
-            $template = null;
-            if ($isCompetition) {
-                $template = $templates->firstWhere('certificate_type', 'competition') ?? $templates->first();
-            } else {
-                $nextBelt = $p['next_belt'] ?? '';
-                $norm = strtolower(trim(preg_replace('/\s*belt\s*$/i', '', $nextBelt)));
-                foreach ($beltKeys as $k) {
-                    if ($k === $norm || str_contains($norm, $k)) {
-                        $template = $beltTemplateCache[$k] ?? null;
-                        break;
-                    }
-                }
-                if (!$template) {
-                    $template = $templates->firstWhere('certificate_type', 'belt') ?? $templates->first();
-                }
-            }
-
-            $backgroundImage = null;
-            if ($template && $template->background_image) {
-                $imagePath = storage_path('app/public/' . $template->background_image);
-                if (!file_exists($imagePath)) {
-                    $imagePath = public_path('storage/' . $template->background_image);
-                }
-                if (file_exists($imagePath)) {
-                    $backgroundImage = 'data:' . mime_content_type($imagePath) . ';base64,' . base64_encode(file_get_contents($imagePath));
-                }
-            }
-
+            $template = $resolveTemplate($p);
             $certObj = (object)[
                 'id' => $event->id,
                 'event_title' => $event->title,
@@ -1696,16 +1731,14 @@ class EventController extends Controller
             $items[] = [
                 'certificate' => $certObj,
                 'participant' => $p,
-                'backgroundImage' => $backgroundImage,
+                'backgroundImage' => $resolveBackgroundPath($template),
             ];
         }
 
-        $pdf = Pdf::loadView('admin.certificates.certificates_bulk_pdf', [
+        $pdf = $makePdf('admin.certificates.certificates_bulk_pdf', [
             'items' => $items,
             'certType' => $certType,
-        ])->setPaper($paperSize, 'portrait')
-          ->setOption('enable-html5-parser', true)
-          ->setOption('enable-local-file-access', true);
+        ]);
 
         $safeTitle = Str::slug($event->title ?: 'attended') . '_attended_certificates.pdf';
         return $pdf->download($safeTitle);

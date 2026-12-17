@@ -44,6 +44,15 @@ class CertificateController extends Controller
     public const INTRO_SCHOOL_TEMPLATE_NAMES = self::PLACEMENT_TEMPLATE_NAMES;
     public const CHAMPIONSHIP_TEMPLATE_NAMES = self::PLACEMENT_TEMPLATE_NAMES;
 
+    /**
+     * Combined DomPDF HTML with many full-page backgrounds OOMs the HTML5 parser.
+     * Above this count, bulk download uses one-PDF-at-a-time ZIP instead.
+     */
+    private const BULK_COMBINED_PDF_MAX = 20;
+
+    /** @var array<string, string|null> */
+    private array $backgroundImageCache = [];
+
     private const BELT_TEMPLATE_KEYS = [
         'brown 4th kyu',
         'brown 3rd kyu',
@@ -289,14 +298,16 @@ $registration = Registration::with(['event.category'])->findOrFail($registration
             ? [0, 0, 595.276, 841.89]
             : [0, 0, 680.315, 935.433];
 
-        $pdf = Pdf::loadView('admin.certificates.certificate_pdf', [
-            'certificate' => $certificate,
-            'participant' => $participant,
-            'backgroundImage' => $backgroundImage,
-            'certType' => $certificateType,
-        ])->setPaper($paperSize, 'portrait')
-          ->setOption('enable-html5-parser', true)
-          ->setOption('enable-local-file-access', true);
+        $pdf = $this->makeCertificatePdf(
+            'admin.certificates.certificate_pdf',
+            [
+                'certificate' => $certificate,
+                'participant' => $participant,
+                'backgroundImage' => $backgroundImage,
+                'certType' => $certificateType,
+            ],
+            $paperSize
+        );
 
         $slug = Str::slug($participant['name'] ?? '') ?: 'certificate';
         $filename = $slug . '.pdf';
@@ -306,7 +317,7 @@ $registration = Registration::with(['event.category'])->findOrFail($registration
 
     /**
      * Download all certificates as a single combined PDF (each certificate on a separate page).
-     * If ?format=zip is explicitly provided, downloads as ZIP archive.
+     * Large batches (or ?format=zip) download as a ZIP of individual PDFs to avoid DomPDF OOM.
      */
     public function downloadAll($id)
     {
@@ -345,48 +356,113 @@ $registration = Registration::with(['event.category'])->findOrFail($registration
             session()->flash('warning', count($skipped) . ' participant(s) were skipped during download. See list below.');
         }
 
-        // If explicitly requested as zip archive
-        if (request()->query('format') === 'zip') {
-            $zipFileName = 'certificates-' . $certificate->id . '-' . time() . '.zip';
-            $zipPath = storage_path('app/temp/' . $zipFileName);
-            
-            if (!file_exists(storage_path('app/temp'))) {
-                mkdir(storage_path('app/temp'), 0755, true);
-            }
+        $forceZip = request()->query('format') === 'zip';
+        $useZip = $forceZip || $generated > self::BULK_COMBINED_PDF_MAX;
 
-            $zip = new ZipArchive();
-            if ($zip->open($zipPath, ZipArchive::CREATE) !== TRUE) {
-                return redirect()->back()->with('error', 'Could not create ZIP file.');
-            }
-
-            foreach ($items as $item) {
-                $pdf = Pdf::loadView('admin.certificates.certificate_pdf', [
-                    'certificate' => $item['certificate'],
-                    'participant' => $item['participant'],
-                    'backgroundImage' => $item['backgroundImage'],
-                    'certType' => $certificateType,
-                ])->setPaper($paperSize, 'portrait')
-                  ->setOption('enable-html5-parser', true)
-                  ->setOption('enable-local-file-access', true);
-
-                $pdfContent = $pdf->output();
-                $safeFilename = $this->createSafeFilename($item['participant']['name'] ?? 'participant') . '.pdf';
-                $zip->addFromString($safeFilename, $pdfContent);
-            }
-
-            $zip->close();
-            return response()->download($zipPath, $zipFileName)->deleteFileAfterSend(true);
+        if ($useZip) {
+            return $this->downloadCertificateItemsAsZip(
+                $items,
+                $certificateType,
+                $paperSize,
+                'certificates-' . $certificate->id . '-' . time() . '.zip'
+            );
         }
 
-        $pdf = Pdf::loadView('admin.certificates.certificates_bulk_pdf', [
-            'items' => $items,
-            'certType' => $certificateType,
-        ])->setPaper($paperSize, 'portrait')
-          ->setOption('enable-html5-parser', true)
-          ->setOption('enable-local-file-access', true);
+        $pdf = $this->makeCertificatePdf(
+            'admin.certificates.certificates_bulk_pdf',
+            [
+                'items' => $items,
+                'certType' => $certificateType,
+            ],
+            $paperSize
+        );
 
         $safeTitle = Str::slug($certificate->event_title ?: 'certificates') . '_combined.pdf';
         return $pdf->download($safeTitle);
+    }
+
+    /**
+     * Build one DomPDF instance with local-file options (backgrounds are filesystem paths).
+     */
+    private function makeCertificatePdf(string $view, array $data, array $paperSize)
+    {
+        return Pdf::loadView($view, $data)
+            ->setPaper($paperSize, 'portrait')
+            ->setOption('enable-html5-parser', true)
+            ->setOption('enable-local-file-access', true)
+            ->setOption('chroot', base_path());
+    }
+
+    /**
+     * Generate each certificate PDF individually into a ZIP (memory-safe for large batches).
+     */
+    private function downloadCertificateItemsAsZip(array $items, string $certificateType, array $paperSize, string $zipFileName)
+    {
+        @set_time_limit(0);
+
+        $tempDir = storage_path('app/temp');
+        if (!file_exists($tempDir)) {
+            mkdir($tempDir, 0755, true);
+        }
+
+        $zipPath = $tempDir . '/' . $zipFileName;
+        $zip = new ZipArchive();
+        if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+            return redirect()->back()->with('error', 'Could not create ZIP file.');
+        }
+
+        $tempFiles = [];
+        $usedNames = [];
+
+        try {
+            foreach ($items as $index => $item) {
+                $pdf = $this->makeCertificatePdf(
+                    'admin.certificates.certificate_pdf',
+                    [
+                        'certificate' => $item['certificate'],
+                        'participant' => $item['participant'],
+                        'backgroundImage' => $item['backgroundImage'],
+                        'certType' => $certificateType,
+                    ],
+                    $paperSize
+                );
+
+                $baseName = $this->createSafeFilename($item['participant']['name'] ?? 'participant');
+                $safeFilename = $baseName . '.pdf';
+                if (isset($usedNames[$safeFilename])) {
+                    $usedNames[$safeFilename]++;
+                    $safeFilename = $baseName . '_' . $usedNames[$safeFilename] . '.pdf';
+                } else {
+                    $usedNames[$safeFilename] = 1;
+                }
+
+                $tmpPdf = $tempDir . '/cert_' . $index . '_' . uniqid('', true) . '.pdf';
+                file_put_contents($tmpPdf, $pdf->output());
+                unset($pdf);
+                $tempFiles[] = $tmpPdf;
+
+                $zip->addFile($tmpPdf, $safeFilename);
+
+                if (($index + 1) % 5 === 0) {
+                    gc_collect_cycles();
+                }
+            }
+        } catch (\Throwable $e) {
+            $zip->close();
+            foreach ($tempFiles as $file) {
+                @unlink($file);
+            }
+            @unlink($zipPath);
+            Log::error('Bulk certificate ZIP failed', ['error' => $e->getMessage()]);
+            return redirect()->back()->with('error', 'Certificate download failed due to a server error. Please try again.');
+        }
+
+        $zip->close();
+        foreach ($tempFiles as $file) {
+            @unlink($file);
+        }
+
+        return response()->download($zipPath, $zipFileName)->deleteFileAfterSend(true);
     }
 
     /**
@@ -902,27 +978,36 @@ $registration = Registration::with(['event.category'])->findOrFail($registration
     }
 
     /**
-     * Get base64 data URL for template background image, or null.
+     * Resolve template background to an absolute filesystem path for DomPDF.
+     * Avoids embedding base64 images (which OOMs the HTML5 parser on bulk PDFs).
      */
     private function getBackgroundImageForTemplate($template)
     {
         if (!$template || !$template->background_image) {
             return null;
         }
-        $imagePath = storage_path('app/public/' . $template->background_image);
-        if (!file_exists($imagePath)) {
-            $imagePath = public_path('storage/' . $template->background_image);
+
+        $key = (string) $template->background_image;
+        if (array_key_exists($key, $this->backgroundImageCache)) {
+            return $this->backgroundImageCache[$key];
         }
-        if (!file_exists($imagePath)) {
-            $imagePath = base_path('storage/app/public/' . $template->background_image);
+
+        $candidates = [
+            public_path('storage/' . $template->background_image),
+            storage_path('app/public/' . $template->background_image),
+            base_path('storage/app/public/' . $template->background_image),
+        ];
+
+        $resolved = null;
+        foreach ($candidates as $imagePath) {
+            if (is_file($imagePath)) {
+                $resolved = realpath($imagePath) ?: $imagePath;
+                break;
+            }
         }
-        if (!file_exists($imagePath)) {
-            return null;
-        }
-        $imageData = file_get_contents($imagePath);
-        $base64 = base64_encode($imageData);
-        $mimeType = mime_content_type($imagePath) ?: 'image/jpeg';
-        return 'data:' . $mimeType . ';base64,' . $base64;
+
+        $this->backgroundImageCache[$key] = $resolved;
+        return $resolved;
     }
 
     /**
